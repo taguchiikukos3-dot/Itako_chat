@@ -4,8 +4,10 @@
 タコの画像: このファイルと同じ場所に tako.png（または .jpg / .webp）を置く
 """
 
+import logging
 import os
 import re
+import time
 from pathlib import Path
 
 import streamlit as st
@@ -15,23 +17,88 @@ from itako_core import tako
 
 # 1回の来訪で聞ける質問の上限（API 利用料の暴走防止。リロードでリセットされる簡易版）
 MAX_QUESTIONS = int(os.environ.get("ITAKO_MAX_QUESTIONS", "30"))
+# URL の末尾に ?debug=1 を付けると、どこに時間がかかっているかを各返答の下に出す
+DEBUG = st.query_params.get("debug") == "1"
+logger = logging.getLogger("itako")
+logging.basicConfig(level=logging.INFO)
 END_WORDS = {"終了", "おわり", "終わり", "exit", "quit", "さようなら", "またね"}
 
 HERE = Path(__file__).parent
-TAKO_IMAGE = next(
+TAKO_PATH = next(
     (HERE / f"tako.{ext}" for ext in ("png", "jpg", "jpeg", "webp") if (HERE / f"tako.{ext}").exists()),
     None,
 )
-AVATARS = {
-    "user": "🧑",
-    "politician": "🎙️",
-    "tako": str(TAKO_IMAGE) if TAKO_IMAGE else "🐙",
-}
 
 st.set_page_config(
     page_title="イタコ蛸の口寄せ所", page_icon="🐙", layout="centered",
     initial_sidebar_state="collapsed",
 )
+
+
+@st.cache_data
+def prepare_tako_image(path_str, mtime):
+  """タコ画像の白い余白を切り落とし、背景が透過していなければ白背景を抜く。
+
+  - すでに透過している画像は、余白を切るだけ
+  - 白背景の画像は、四隅からつながっている白い領域だけを背景とみなして抜く
+    （着物の白など、絵の内側の白は残す）
+  - 背景との境目は「白を透明に置き換える」処理で、ふわっとした輪郭を保つ
+  mtime はファイルを差し替えたときにキャッシュを作り直すための引数
+  """
+  import io
+
+  import numpy as np
+  from PIL import Image, ImageDraw, ImageFilter
+
+  img = Image.open(path_str).convert("RGBA")
+  if img.getchannel("A").getextrema()[0] >= 250:  # 透過ピクセルがない＝白背景
+    marker = img.convert("RGB")
+    w, h = marker.size
+    for xy in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+      ImageDraw.floodfill(marker, xy, (255, 0, 255), thresh=60)
+    m = np.asarray(marker)
+    bg = (m[..., 0] == 255) & (m[..., 1] == 0) & (m[..., 2] == 255)
+
+    # 背景に接する幅8px の帯だけ、白を透明に置き換える
+    near = np.asarray(Image.fromarray(bg.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(17))) > 0
+    band = near & ~bg
+    rgba = np.asarray(img).astype(np.float32)
+    rgb = rgba[..., :3]
+    a = (255 - rgb).max(axis=2) / 255  # 白からどれだけ離れているか
+    soft_rgb = 255 - (255 - rgb) / np.maximum(a, 1e-3)[..., None]
+    rgb[band] = soft_rgb[band]
+    alpha = np.full(bg.shape, 255.0)
+    alpha[band] = a[band] * 255
+    alpha[bg] = 0
+    rgba[..., :3] = np.clip(rgb, 0, 255)
+    rgba[..., 3] = alpha
+    img = Image.fromarray(rgba.astype(np.uint8), "RGBA")
+
+  # 余白を切り落とす（タコを大きく見せる）
+  bbox = img.getchannel("A").point(lambda v: 255 if v > 20 else 0).getbbox()
+  if bbox:
+    pad = 16
+    img = img.crop((
+        max(0, bbox[0] - pad), max(0, bbox[1] - pad),
+        min(img.width, bbox[2] + pad), min(img.height, bbox[3] + pad),
+    ))
+  buf = io.BytesIO()
+  img.save(buf, format="PNG")
+  return buf.getvalue()
+
+
+TAKO_IMAGE = None
+if TAKO_PATH:
+  try:
+    TAKO_IMAGE = prepare_tako_image(str(TAKO_PATH), TAKO_PATH.stat().st_mtime)
+  except Exception:  # noqa: BLE001  画像処理に失敗しても元画像で表示する
+    TAKO_IMAGE = TAKO_PATH.read_bytes()
+
+AVATARS = {
+    "user": "🧑",
+    "politician": "🎙️",
+    "tako": TAKO_IMAGE if TAKO_IMAGE else "🐙",
+}
 
 
 # ------------------------------------------------------------
@@ -50,7 +117,18 @@ def get_itako():
   if not api_key:
     st.error("GEMINI_API_KEY が設定されていないタコ。Streamlit の Secrets に登録してね。")
     st.stop()
-  return core.Itako(api_key, get_secret("ITAKO_DATA_DIR", "./kokkai_data"))
+  t0 = time.time()
+  def model_list(key):
+    value = get_secret(key)
+    return [m.strip() for m in value.split(",") if m.strip()] if value else None
+
+  obj = core.Itako(
+      api_key, get_secret("ITAKO_DATA_DIR", "./kokkai_data"),
+      chat_models=model_list("GEMINI_CHAT_MODELS"), fast_models=model_list("GEMINI_FAST_MODELS"),
+  )
+  obj.startup_sec = time.time() - t0
+  logger.info("起動（Embeddingモデル読み込みなど） %.1f秒", obj.startup_sec)
+  return obj
 
 
 WELCOME = tako(
@@ -125,6 +203,26 @@ def render_message(m):
     if m["kind"] == "politician" and not m["cited"] and "[カルテ]" not in m["text"]:
       st.caption(tako("今の返答、記録からの引用がひとつもないタコ。推測混じりかもしれないから、『審神者』で確かめるのがおすすめタコ。"))
     render_sources(sources, m.get("cited") or [])
+    if DEBUG and m.get("timing"):
+      st.caption("⏱ " + m["timing"])
+
+
+def format_timing(turn, total):
+  parts = [f"{k} {v:.1f}秒" for k, v in turn.timings.items()]
+  parts.append(f"全体 {total:.1f}秒")
+  parts.append(f"モデル {turn.model or '-'}")
+  if turn.notes:
+    parts.append("再試行 " + ", ".join(turn.notes))
+  sim = getattr(itako, "last_top_sim", None)
+  if sim is not None:
+    parts.append(f"最大類似度 {sim:.2f}（しきい値 {core.MIN_SIM}）")
+  return " / ".join(parts)
+
+
+def oops(prefix, e):
+  """ユーザーには読みやすい文を出し、詳しい内容はログ（Manage app）に残す"""
+  logger.exception("Gemini 呼び出しで失敗")
+  return tako(prefix + core.friendly_error(e))
 
 
 def add_tako(text, **extra):
@@ -155,7 +253,7 @@ st.markdown(
 _, mid, _ = st.columns([1, 2, 1])
 with mid:
   if TAKO_IMAGE:
-    st.image(str(TAKO_IMAGE), width="stretch")
+    st.image(TAKO_IMAGE, width="stretch")
   else:
     st.markdown("<div style='text-align:center;font-size:7rem;line-height:1'>🐙</div>", unsafe_allow_html=True)
 st.markdown("<h1 class='itako-title'>イタコ蛸の口寄せ所</h1>", unsafe_allow_html=True)
@@ -230,6 +328,7 @@ def summon(raw):
         add_tako(tako("名前が読み取れなかったタコ〜。フルネームの漢字だけ書いてみてタコ。"))
         return
       log = []
+      t_start = time.time()
 
       def say(text):
         log.append(text)
@@ -259,11 +358,18 @@ def summon(raw):
         with st.spinner("📜 魂のカルテを執筆中…"):
           say(tako("最後に、記録をぜんぶ眺めて『魂のカルテ』を書いてるタコ。この人が何を大事にしてる人なのか、吸盤で読み解いてるタコ…"))
           try:
+            t_prof = time.time()
             profile = itako.build_profile(speaker)
+            itako.register_timings = {**getattr(itako, "register_timings", {}), "カルテ作成": time.time() - t_prof}
           except Exception as e:  # noqa: BLE001
-            add_tako(tako(f"カルテ作りで墨を吐いちゃったタコ…（{e}）もう一回名前を書いてみてタコ。"), log=log)
+            add_tako(oops("カルテ作りで墨を吐いちゃったタコ。", e), log=log)
             return
 
+  timings = {**getattr(itako, "register_timings", {}), "口寄せ全体": time.time() - t_start}
+  timing = " / ".join(f"{k} {v:.1f}秒" for k, v in timings.items())
+  timing += f" / 起動 {getattr(itako, 'startup_sec', 0):.1f}秒（初回のみ）"
+  itako.register_timings = {}
+  logger.info("口寄せ %s %s", speaker, timing)
   S.update(phase="talk", speaker=speaker, profile=profile, history=[], last_turn=None)
   add_tako(
       tako(
@@ -273,6 +379,7 @@ def summon(raw):
           "困ったら下の『🐙 タコに頼む』を押すタコ。"
       ),
       log=log,
+      timing=timing,
   )
 
 
@@ -284,18 +391,21 @@ def ask(question):
   with live:
     render_message(user_msg)
     with st.chat_message("politician", avatar=AVATARS["politician"]):
+      t0 = time.time()
       try:
         with st.spinner("🐙 霊波を受信中タコ…"):
           turn = itako.prepare_turn(S.speaker, S.profile, question, S.history)
         st.caption(f"🎙️ {S.speaker}　{gauge(turn.level)}")
-        st.write_stream(itako.stream_reply(turn))
+        st.write_stream(itako.stream_reply(turn, on_retry=lambda msg: st.toast(msg, icon="🐙")))
       except Exception as e:  # noqa: BLE001
-        st.markdown(tako(f"ぎゃっ！霊波が途切れたタコ…（{e}）もう一回聞いてみてタコ。"))
+        st.markdown(oops("ぎゃっ！", e))
         st.stop()  # 失敗した質問は履歴に残さない
+  timing = format_timing(turn, time.time() - t0)
+  logger.info("返答 %s", timing)
   S.questions += 1
   S.messages += [user_msg, {
       "kind": "politician", "speaker": S.speaker, "text": turn.answer, "level": turn.level,
-      "sources": turn.sources, "cited": turn.cited,
+      "sources": turn.sources, "cited": turn.cited, "timing": timing,
   }]
   S.history += [{"role": "user", "text": question}, {"role": "model", "text": turn.answer}]
   S.last_turn = {"question": question, "answer": turn.answer, "sources": turn.sources}
@@ -307,7 +417,7 @@ def saniwa():
     try:
       verdict = itako.saniwa(S.speaker, t["question"], t["answer"], t["sources"])
     except Exception as e:  # noqa: BLE001
-      add_tako(tako(f"見極めの途中で墨を吐いちゃったタコ…（{e}）"))
+      add_tako(oops("見極めの途中で墨を吐いちゃったタコ。", e))
       return
   # 審神者は返答で引用されなかった記録にも触れるので、言及された番号を拾って対応表を出す
   numbers = core.cited_numbers(verdict, len(t["sources"])) or list(range(1, len(t["sources"]) + 1))
@@ -321,7 +431,7 @@ def farewell():
       try:
         add_tako("**🕯️ お別れの儀**\n\n" + itako.farewell(speaker, S.history))
       except Exception as e:  # noqa: BLE001
-        add_tako(tako(f"儀式の途中で墨を吐いちゃったタコ…（{e}）"))
+        add_tako(oops("儀式の途中で墨を吐いちゃったタコ。", e))
   back_to_summon(tako(f"{speaker}さんは霊界へ戻っていったタコ。") + "\n\n" + ASK_NEXT)
 
 
