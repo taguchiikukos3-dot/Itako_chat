@@ -23,9 +23,9 @@ from sentence_transformers import SentenceTransformer
 # ------------------------------------------------------------
 # 設定
 # ------------------------------------------------------------
-CHAT_MODEL = "gemini-2.5-flash"        # 本人の返答・審神者
-FAST_MODEL = "gemini-2.5-flash-lite"   # 検索文の生成・お別れの儀
-PROFILE_MODEL = "gemini-2.5-flash"     # 魂のカルテ（登録時に1回だけ）
+CHAT_MODEL = "gemini-3.5-flash"        # 本人の返答・審神者
+FAST_MODEL = "gemini-3.5-flash-lite"   # 検索文の生成・お別れの儀
+PROFILE_MODEL = "gemini-3.5-flash"     # 魂のカルテ（登録時に1回だけ）
 CHAT_THINKING_BUDGET = 0               # 0=思考なしで最速。質を上げたいなら 512 など
 EMBED_MODEL = "intfloat/multilingual-e5-small"
 
