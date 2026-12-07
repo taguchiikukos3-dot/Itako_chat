@@ -1,21 +1,37 @@
 """🐙 イタコ蛸の口寄せ所（Streamlit 版）
 
 起動: streamlit run app.py
+タコの画像: このファイルと同じ場所に tako.png（または .jpg / .webp）を置く
 """
 
 import os
 import re
+from pathlib import Path
 
 import streamlit as st
 
 import itako_core as core
 from itako_core import tako
 
-# 1セッションで聞ける質問の上限（API 利用料の暴走防止。リロードでリセットされる簡易版）
+# 1回の来訪で聞ける質問の上限（API 利用料の暴走防止。リロードでリセットされる簡易版）
 MAX_QUESTIONS = int(os.environ.get("ITAKO_MAX_QUESTIONS", "30"))
-AVATARS = {"user": "🧑", "politician": "🎙️", "tako": "🐙"}
+END_WORDS = {"終了", "おわり", "終わり", "exit", "quit", "さようなら", "またね"}
 
-st.set_page_config(page_title="イタコ蛸の口寄せ所", page_icon="🐙", layout="centered")
+HERE = Path(__file__).parent
+TAKO_IMAGE = next(
+    (HERE / f"tako.{ext}" for ext in ("png", "jpg", "jpeg", "webp") if (HERE / f"tako.{ext}").exists()),
+    None,
+)
+AVATARS = {
+    "user": "🧑",
+    "politician": "🎙️",
+    "tako": str(TAKO_IMAGE) if TAKO_IMAGE else "🐙",
+}
+
+st.set_page_config(
+    page_title="イタコ蛸の口寄せ所", page_icon="🐙", layout="centered",
+    initial_sidebar_state="collapsed",
+)
 
 
 # ------------------------------------------------------------
@@ -32,28 +48,34 @@ def get_secret(key, default=""):
 def get_itako():
   api_key = get_secret("GEMINI_API_KEY")
   if not api_key:
-    st.error("GEMINI_API_KEY が設定されていないタコ。.streamlit/secrets.toml に書いてね。")
+    st.error("GEMINI_API_KEY が設定されていないタコ。Streamlit の Secrets に登録してね。")
     st.stop()
   return core.Itako(api_key, get_secret("ITAKO_DATA_DIR", "./kokkai_data"))
 
 
-def reset_session(speaker="", profile=None, messages=None):
+WELCOME = tako(
+    "イタコ蛸の口寄せ所へようこそタコ〜！オラは国会会議録の霊波を受信できるイタコ蛸タコ。"
+    "話してみたい政治家の名前を、フルネームの漢字で下に書くタコ。"
+)
+ASK_NEXT = tako("次は誰を呼ぶタコ？フルネームの漢字で書くタコ〜")
+
+if "phase" not in st.session_state:
   st.session_state.update(
-      speaker=speaker,
-      profile=profile,
-      messages=messages or [],  # 画面表示用
-      history=[],               # モデルに渡す会話（本人とのやりとりのみ）
-      last_turn=None,           # 審神者用
-      ended=False,
+      phase="summon",   # summon: 名前待ち / talk: 対話中
+      speaker="", profile=None,
+      messages=[{"kind": "tako", "text": WELCOME}],
+      history=[],       # モデルに渡す会話（本人とのやりとりのみ）
+      last_turn=None,   # 審神者用
+      questions=0,
   )
-
-
-if "speaker" not in st.session_state:
-  reset_session()
-  st.session_state.questions = 0
 
 itako = get_itako()
 S = st.session_state
+
+
+def back_to_summon(message):
+  S.update(phase="summon", speaker="", profile=None, history=[], last_turn=None)
+  add_tako(message)
 
 
 # ------------------------------------------------------------
@@ -73,7 +95,7 @@ def linkify(text, sources):
   return re.sub(r"\[(\d+)\](?!\()", repl, text)
 
 
-def render_sources(sources, numbers, title="📜 根拠にした発言記録"):
+def render_sources(sources, numbers):
   """[番号] と会議録の対応表。抜粋は開閉式で読める"""
   if not numbers:
     return
@@ -81,8 +103,7 @@ def render_sources(sources, numbers, title="📜 根拠にした発言記録"):
   for n in numbers:
     m = sources[n - 1]["meta"]
     lines.append(f"**[{n}]** {m['date']} {m['house']} {m['meeting']}（{m['role']}） [会議録を開く]({m['url']})")
-  st.markdown(f"<small>{title}</small>", unsafe_allow_html=True)
-  st.caption("  \n".join(lines))
+  st.caption("📜 根拠にした発言記録  \n" + "  \n".join(lines))
   with st.expander("発言の抜粋を読む"):
     for n in numbers:
       s = sources[n - 1]
@@ -94,195 +115,226 @@ def render_message(m):
   with st.chat_message(m["kind"], avatar=AVATARS[m["kind"]]):
     sources = m.get("sources") or []
     if m["kind"] == "politician":
-      st.caption(gauge(m["level"]))
+      st.caption(f"🎙️ {m['speaker']}　{gauge(m['level'])}")
       if m["level"] == 0:
         st.caption(tako("むむ…この話題の霊波はかなり弱いタコ。ここからは本人の価値観からの推測が多めになるタコ。"))
+    if m.get("log"):
+      with st.expander("🕯️ 口寄せのようす"):
+        st.markdown("\n\n".join(m["log"]))
     st.markdown(linkify(m["text"], sources))
     if m["kind"] == "politician" and not m["cited"] and "[カルテ]" not in m["text"]:
       st.caption(tako("今の返答、記録からの引用がひとつもないタコ。推測混じりかもしれないから、『審神者』で確かめるのがおすすめタコ。"))
     render_sources(sources, m.get("cited") or [])
 
 
-def add_tako(text, sources=None, cited=None):
-  S.messages.append({"kind": "tako", "text": text, "sources": sources or [], "cited": cited or []})
+def add_tako(text, **extra):
+  S.messages.append({"kind": "tako", "text": text, **extra})
 
 
-# ------------------------------------------------------------
-# サイドバー（クリックの受け付けだけ。重い処理は本文側でやる）
-# ------------------------------------------------------------
-with st.sidebar:
-  st.markdown("### 🕯️ 口寄せ")
-  with st.form("summon", clear_on_submit=False):
-    name_input = st.text_input("呼び出す政治家（フルネーム）", placeholder="例：山田太郎")
-    summon_clicked = st.form_submit_button("口寄せする", type="primary", width="stretch")
-
-  active = bool(S.speaker) and not S.ended
-  st.markdown("### 🐙 タコおすすめの問い")
-  quick_q = None
-  for q in core.DEEP_QUESTIONS:
-    if st.button(q, disabled=not active, width="stretch"):
-      quick_q = q
-
-  st.markdown("### 🔮 儀式")
-  saniwa_clicked = st.button(
-      "🔍 審神者：今の返答は本物？", disabled=not (active and S.last_turn), width="stretch"
-  )
-  farewell_clicked = st.button(
-      "🕯️ お別れの儀（ふりかえり）", disabled=not (active and S.history), width="stretch"
-  )
-  st.caption(f"この口寄せ所で聞けるのは1回の来訪で {MAX_QUESTIONS} 問までタコ（残り {MAX_QUESTIONS - S.questions} 問）")
-
-
-# ------------------------------------------------------------
-# ヘッダー
-# ------------------------------------------------------------
-st.title("🐙 イタコ蛸の口寄せ所")
-st.caption("国会会議録から再現した「霊」との対話です。本人の発言そのものではありません。")
-
-tab_chat, tab_profile = st.tabs(["💬 対話の間", "📜 魂のカルテ"])
-
-
-# ------------------------------------------------------------
-# 口寄せ処理
-# ------------------------------------------------------------
-def summon(name):
-  speaker = core.normalize_name(name)
-  if not speaker:
-    st.warning(tako("名前が入ってないタコ〜！フルネームの漢字で頼むタコ。"))
-    return
-
-  with st.status(f"🕯️ {speaker} を口寄せ中タコ…", expanded=True) as status:
-    if itako.is_registered(speaker):
-      st.write(tako(f"ぬぬぬ…『{speaker}』の魂は霊界DBに登録済みタコ！すぐ降ろすタコ〜！"))
-    else:
-      st.write(tako(f"『{speaker}』はまだ霊界DBにいないタコ。永田町の会議録から巻物をたぐり寄せるタコ〜！"))
-      bar = st.progress(0.0, text="📜 巻物をたぐり寄せ中…")
-      story_i, saved = 0, 0
-      try:
-        for fetched, total, saved in itako.register(speaker):
-          if story_i < len(core.TAKO_STORIES):
-            st.write(tako(core.TAKO_STORIES[story_i]))
-            story_i += 1
-          bar.progress(fetched / total, text=f"📜 巻物 {fetched} / {total} 本（記憶の欠片 {saved} 個）")
-      except Exception as e:  # noqa: BLE001
-        status.update(label="通信エラー", state="error")
-        st.write(tako(f"ぎゃっ！通信エラーで霊力が途切れたタコ…（{e}）"))
-        return
-      if saved == 0:
-        status.update(label="見つからなかったタコ", state="error")
-        st.write(tako(f"むむっ…『{speaker}』の国会発言が見つからなかったタコ。漢字が合ってるか確かめるタコ〜！"))
-        return
-
-    profile = itako.load_profile(speaker)
-    if profile is None:
-      st.write(tako("最後に、記録をぜんぶ眺めて『魂のカルテ』を書いてるタコ。この人が何を大事にしてる人なのか、吸盤で読み解いてるタコ…"))
-      try:
-        profile = itako.build_profile(speaker)
-      except Exception as e:  # noqa: BLE001
-        status.update(label="カルテ作りに失敗", state="error")
-        st.write(tako(f"カルテ作りで墨を吐いちゃったタコ…（{e}）もう一回呼んでみてタコ。"))
-        return
-    status.update(label=f"降霊完了タコ！ {speaker}さんが降りてきたタコ", state="complete", expanded=False)
-
-  reset_session(speaker, profile, [{
-      "kind": "tako",
-      "text": tako(
-          f"{speaker}さんを口寄せしたタコ。この人は国会の記録から再現した霊タコ。"
-          "本人そのものじゃないから、気になったら『審神者』で確かめるタコ。"
-          "政策の賛否だけじゃなく『なぜそう考えるのか』を聞くと面白いタコよ〜"
-      ),
-  }])
-  st.rerun()
-
-
-with tab_chat:
-  if summon_clicked:
-    summon(name_input)
-
-  if saniwa_clicked and S.last_turn:
-    with st.spinner("🔍 審神者タコが霊波を見極め中…"):
-      try:
-        t = S.last_turn
-        verdict = itako.saniwa(S.speaker, t["question"], t["answer"], t["sources"])
-        # 審神者は返答で引用されなかった記録にも触れるので、言及された番号を拾って対応表を出す
-        numbers = core.cited_numbers(verdict, len(t["sources"])) or list(range(1, len(t["sources"]) + 1))
-        add_tako("**🔍 審神者タコの見極め**\n\n" + verdict, t["sources"], numbers)
-      except Exception as e:  # noqa: BLE001
-        add_tako(tako(f"見極めの途中で墨を吐いちゃったタコ…（{e}）"))
-
-  if farewell_clicked and S.history:
-    with st.spinner("🕯️ お別れの儀をとりおこない中…"):
-      try:
-        add_tako("**🕯️ お別れの儀**\n\n" + itako.farewell(S.speaker, S.history))
-        add_tako(tako(f"{S.speaker}さんは霊界へ戻っていったタコ。またいつでも呼ぶタコ〜！"))
-        S.ended = True
-      except Exception as e:  # noqa: BLE001
-        add_tako(tako(f"儀式の途中で墨を吐いちゃったタコ…（{e}）"))
-
-  if not S.speaker:
-    st.markdown(
-        """
-```
-    ＿＿＿
-   ／   ＼
-  ｜ ◉ ◉ ｜  ＜ イタコ蛸の口寄せ所へようこそタコ〜！
-   ＼ ＿＿ ／   ＜ 左のメニューから、呼びたい政治家の名前を入れるタコ
-  ／｜ ｜ ｜＼
-```
-"""
-    )
-
-  for m in S.messages:
-    render_message(m)
-
-
-with tab_profile:
+@st.dialog("📜 魂のカルテ", width="large")
+def show_profile():
   st.markdown(core.profile_to_markdown(S.speaker, S.profile))
-  if S.profile:
-    st.caption(
-        f"国会での発言 {S.profile.get('_built_from', '?')} チャンクから、タコが吸盤で読み解いたカルテです。本人の公式見解ではありません。"
-    )
+  st.caption(
+      f"国会での発言 {S.profile.get('_built_from', '?')} チャンクから、タコが吸盤で読み解いたカルテです。本人の公式見解ではありません。"
+  )
 
 
 # ------------------------------------------------------------
-# 対話
+# ヘッダー：タコをど真ん中に
 # ------------------------------------------------------------
-if not S.speaker:
-  placeholder, disabled = "まずは左で政治家を口寄せするタコ", True
-elif S.ended:
-  placeholder, disabled = "霊界へ戻ったタコ。また口寄せしてね", True
+st.markdown(
+    """
+<style>
+  [data-testid="stSidebarCollapsedControl"] { display: none; }
+  .itako-title { text-align: center; margin: 0.2rem 0 0; }
+  .itako-sub { text-align: center; opacity: 0.7; font-size: 0.85rem; margin-bottom: 1.5rem; }
+</style>
+""",
+    unsafe_allow_html=True,
+)
+_, mid, _ = st.columns([1, 2, 1])
+with mid:
+  if TAKO_IMAGE:
+    st.image(str(TAKO_IMAGE), width="stretch")
+  else:
+    st.markdown("<div style='text-align:center;font-size:7rem;line-height:1'>🐙</div>", unsafe_allow_html=True)
+st.markdown("<h1 class='itako-title'>イタコ蛸の口寄せ所</h1>", unsafe_allow_html=True)
+status_line = f"🕯️ ただいま <b>{S.speaker}</b> さんが降りてきているタコ" if S.speaker else "国会会議録から、政治家の霊を呼び出すタコ"
+st.markdown(
+    f"<p class='itako-sub'>{status_line}<br>会議録から再現した「霊」との対話です。本人の発言そのものではありません。</p>",
+    unsafe_allow_html=True,
+)
+
+
+# ------------------------------------------------------------
+# これまでの会話
+# ------------------------------------------------------------
+for m in S.messages:
+  render_message(m)
+live = st.container()  # 今回の処理を、タコの儀式メニューより上に表示するための枠
+
+
+# ------------------------------------------------------------
+# 儀式メニュー（対話中だけ、入力欄のすぐ上に出す）
+# ------------------------------------------------------------
+action = None
+if S.phase == "talk":
+  with st.popover("🐙 タコに頼む（おすすめの問い・審神者・お別れ）"):
+    st.markdown("**タコおすすめの踏み込んだ問い**")
+    for i, q in enumerate(core.DEEP_QUESTIONS):
+      if st.button(q, key=f"q{i}", width="stretch"):
+        action = ("ask", q)
+    st.divider()
+    if st.button("🔍 審神者：今の返答は本物？", disabled=not S.last_turn, width="stretch"):
+      action = ("saniwa",)
+    if st.button("📜 魂のカルテを読む", width="stretch"):
+      show_profile()
+    if st.button("🕯️ お別れの儀（ふりかえり）", disabled=not S.history, width="stretch"):
+      action = ("farewell",)
+    if st.button("🔄 別の人を呼ぶ", width="stretch"):
+      action = ("switch",)
+    st.caption(f"1回の来訪で聞けるのは {MAX_QUESTIONS} 問まで（残り {MAX_QUESTIONS - S.questions} 問）タコ")
+
+if S.phase == "summon":
+  placeholder, disabled = "呼びたい政治家のフルネーム（例：山田太郎）", False
 elif S.questions >= MAX_QUESTIONS:
   placeholder, disabled = "今日の霊力を使い果たしたタコ…", True
 else:
-  placeholder, disabled = f"{S.speaker}さんに聞いてみる", False
+  placeholder, disabled = f"{S.speaker}さんに聞いてみる（「おわり」でお別れ）", False
 
-prompt = st.chat_input(placeholder, disabled=disabled) or (quick_q if not disabled else None)
+prompt = st.chat_input(placeholder, disabled=disabled)
+if prompt and S.phase == "summon":
+  action = ("summon", prompt)
+elif prompt:
+  action = ("farewell",) if prompt.strip().lower() in END_WORDS else ("ask", prompt)
 
-if prompt:
-  S.questions += 1
-  user_msg = {"kind": "user", "text": prompt}
-  S.messages.append(user_msg)
-  with tab_chat:
+
+# ------------------------------------------------------------
+# 口寄せ
+# ------------------------------------------------------------
+def clean_name(text):
+  """「枝野幸男さん呼んで」のような書き方から名前だけ取り出す"""
+  text = core.normalize_name(text)
+  text = re.sub(r"(を|の)?(呼んで|よんで|お願い|おねがい|召喚|口寄せ).*$", "", text)
+  text = re.sub(r"(さん|氏|議員|先生|総理|大臣|代表)$", "", text)
+  return text
+
+
+def summon(raw):
+  S.messages.append({"kind": "user", "text": raw})
+  speaker = clean_name(raw)
+  with live:
+    render_message(S.messages[-1])
+    with st.chat_message("tako", avatar=AVATARS["tako"]):
+      if not speaker:
+        add_tako(tako("名前が読み取れなかったタコ〜。フルネームの漢字だけ書いてみてタコ。"))
+        return
+      log = []
+
+      def say(text):
+        log.append(text)
+        st.markdown(text)
+
+      if itako.is_registered(speaker):
+        say(tako(f"ぬぬぬ…『{speaker}』の魂は霊界DBに登録済みタコ！すぐ降ろすタコ〜！"))
+      else:
+        say(tako(f"『{speaker}』はまだ霊界DBにいないタコ。永田町の会議録から巻物をたぐり寄せるタコ〜！待ってる間、オラの身の上話でも聞くタコ。"))
+        bar = st.progress(0.0, text="📜 巻物をたぐり寄せ中…")
+        story_i, saved = 0, 0
+        try:
+          for fetched, total, saved in itako.register(speaker):
+            if story_i < len(core.TAKO_STORIES):
+              say(tako(core.TAKO_STORIES[story_i]))
+              story_i += 1
+            bar.progress(fetched / total, text=f"📜 巻物 {fetched} / {total} 本（記憶の欠片 {saved} 個）")
+        except Exception as e:  # noqa: BLE001
+          add_tako(tako(f"ぎゃっ！通信エラーで霊力が途切れたタコ…（{e}）もう一回名前を書いてみてタコ。"), log=log)
+          return
+        if saved == 0:
+          add_tako(tako(f"むむっ…『{speaker}』の国会発言が見つからなかったタコ。漢字が合ってるか確かめて、もう一回書くタコ〜！"), log=log)
+          return
+
+      profile = itako.load_profile(speaker)
+      if profile is None:
+        with st.spinner("📜 魂のカルテを執筆中…"):
+          say(tako("最後に、記録をぜんぶ眺めて『魂のカルテ』を書いてるタコ。この人が何を大事にしてる人なのか、吸盤で読み解いてるタコ…"))
+          try:
+            profile = itako.build_profile(speaker)
+          except Exception as e:  # noqa: BLE001
+            add_tako(tako(f"カルテ作りで墨を吐いちゃったタコ…（{e}）もう一回名前を書いてみてタコ。"), log=log)
+            return
+
+  S.update(phase="talk", speaker=speaker, profile=profile, history=[], last_turn=None)
+  add_tako(
+      tako(
+          f"降霊完了タコ！🕯️ {speaker}さんが降りてきたタコ。"
+          "この人は国会の記録から再現した霊で、本人そのものじゃないタコ。"
+          "政策の賛否だけじゃなく『なぜそう考えるのか』を聞くと面白いタコよ〜。"
+          "困ったら下の『🐙 タコに頼む』を押すタコ。"
+      ),
+      log=log,
+  )
+
+
+# ------------------------------------------------------------
+# 対話・儀式
+# ------------------------------------------------------------
+def ask(question):
+  user_msg = {"kind": "user", "text": question}
+  with live:
     render_message(user_msg)
     with st.chat_message("politician", avatar=AVATARS["politician"]):
       try:
         with st.spinner("🐙 霊波を受信中タコ…"):
-          turn = itako.prepare_turn(S.speaker, S.profile, prompt, S.history)
-        st.caption(gauge(turn.level))
-        if turn.level == 0:
-          st.caption(tako("むむ…この話題の霊波はかなり弱いタコ。ここからは本人の価値観からの推測が多めになるタコ。"))
+          turn = itako.prepare_turn(S.speaker, S.profile, question, S.history)
+        st.caption(f"🎙️ {S.speaker}　{gauge(turn.level)}")
         st.write_stream(itako.stream_reply(turn))
-        # 出典リンク付きの表示は、直後の st.rerun() で render_message が描き直す
       except Exception as e:  # noqa: BLE001
-        st.markdown(tako(f"ぎゃっ！霊波が途切れたタコ…（{e}）"))
-        S.messages.pop()  # 失敗した質問は履歴に残さない
-        S.questions -= 1
-        st.stop()
-
-  S.messages.append({
-      "kind": "politician", "text": turn.answer, "level": turn.level,
+        st.markdown(tako(f"ぎゃっ！霊波が途切れたタコ…（{e}）もう一回聞いてみてタコ。"))
+        st.stop()  # 失敗した質問は履歴に残さない
+  S.questions += 1
+  S.messages += [user_msg, {
+      "kind": "politician", "speaker": S.speaker, "text": turn.answer, "level": turn.level,
       "sources": turn.sources, "cited": turn.cited,
-  })
-  S.history += [{"role": "user", "text": prompt}, {"role": "model", "text": turn.answer}]
-  S.last_turn = {"question": prompt, "answer": turn.answer, "sources": turn.sources}
-  st.rerun()  # サイドバーのボタン状態（審神者など）を更新する
+  }]
+  S.history += [{"role": "user", "text": question}, {"role": "model", "text": turn.answer}]
+  S.last_turn = {"question": question, "answer": turn.answer, "sources": turn.sources}
+
+
+def saniwa():
+  t = S.last_turn
+  with live, st.spinner("🔍 審神者タコが霊波を見極め中…"):
+    try:
+      verdict = itako.saniwa(S.speaker, t["question"], t["answer"], t["sources"])
+    except Exception as e:  # noqa: BLE001
+      add_tako(tako(f"見極めの途中で墨を吐いちゃったタコ…（{e}）"))
+      return
+  # 審神者は返答で引用されなかった記録にも触れるので、言及された番号を拾って対応表を出す
+  numbers = core.cited_numbers(verdict, len(t["sources"])) or list(range(1, len(t["sources"]) + 1))
+  add_tako("**🔍 審神者タコの見極め**\n\n" + verdict, sources=t["sources"], cited=numbers)
+
+
+def farewell():
+  speaker = S.speaker
+  if S.history:
+    with live, st.spinner("🕯️ お別れの儀をとりおこない中…"):
+      try:
+        add_tako("**🕯️ お別れの儀**\n\n" + itako.farewell(speaker, S.history))
+      except Exception as e:  # noqa: BLE001
+        add_tako(tako(f"儀式の途中で墨を吐いちゃったタコ…（{e}）"))
+  back_to_summon(tako(f"{speaker}さんは霊界へ戻っていったタコ。") + "\n\n" + ASK_NEXT)
+
+
+if action:
+  kind = action[0]
+  if kind == "summon":
+    summon(action[1])
+  elif kind == "ask":
+    ask(action[1])
+  elif kind == "saniwa" and S.last_turn:
+    saniwa()
+  elif kind == "farewell":
+    farewell()
+  elif kind == "switch":
+    back_to_summon(tako(f"{S.speaker}さんには一旦お帰りいただいたタコ。") + "\n\n" + ASK_NEXT)
+  st.rerun()
