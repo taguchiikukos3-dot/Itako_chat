@@ -23,10 +23,16 @@ from sentence_transformers import SentenceTransformer
 # ------------------------------------------------------------
 # 設定
 # ------------------------------------------------------------
-CHAT_MODEL = "gemini-3.6-flash"        # 本人の返答・審神者
-FAST_MODEL = "gemini-3.5-flash-lite"   # 検索文の生成・お別れの儀
-PROFILE_MODEL = "gemini-3.5-flash"     # 魂のカルテ（登録時に1回だけ）
-CHAT_THINKING_BUDGET = 0               # 0=思考なしで最速。質を上げたいなら 512 など
+# gemini-2.5 系は 2026/12/1 に廃止され、別モデルへ自動転送されている。
+# 3.x 系では temperature は無視され、思考の量は thinking_level で指定する。
+# 503（混雑）はモデルごとに起きるので、違うモデルを順に試すのが一番効く。
+# 順番は Secrets の GEMINI_CHAT_MODELS / GEMINI_FAST_MODELS（カンマ区切り）で変えられる。
+CHAT_MODELS = ["gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite"]  # 返答・審神者・カルテ
+FAST_MODELS = ["gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"]  # お別れの儀
+NO_MINIMAL_THINKING = {"gemini-3.8-flash"}  # thinking_level="minimal" を受け付けないモデル
+# エラーが出たモデルを、全利用者共通で何秒お休みさせるか
+COOLDOWN_SEC = {503: 180, 500: 60, 504: 60, 429: 300, "timeout": 120}
+REQUEST_TIMEOUT_MS = 30_000  # 応答がこれ以上止まったら諦めて次のモデルへ
 EMBED_MODEL = "intfloat/multilingual-e5-small"
 
 DATE_FROM = "2021-01-01"   # 取得する発言の開始日
@@ -43,29 +49,14 @@ HEADERS = {"User-Agent": "itako-tako/2.0 (personal project)", "Accept": "applica
 # 世界観：タコのセリフ
 # ============================================================
 TAKO_STORIES = [
-    "待っている間に、オラの自己紹介をさせてくれタコ。",
     "オラは青森・恐山のふもと、陸奥湾の岩陰で修行してた由緒正しきイタコ蛸タコ。",
-    "昔は迷えるマグロやイカの霊を呼んでたけど、ある日、海底ケーブルに足が絡まって感電しちまったタコ。",
-    "そうしたら、永田町の『会議録の霊波』がバチバチ受信できるようになっちまったタコ！",
-    "「イタコなのに生きている人を降ろせるのか？」って？",
-    "甘いな〜、政治家の言葉には魂がこもってるから『生き霊』として降りてくるタコ！",
-    "ただ、政治家の答弁は1回が長くて重たいタコ〜！",
-    "今、8本の足の吸盤で記憶の欠片を1個ずつ磨いて並べてるところタコ。",
-    "あ、オラの前で『たこ焼き』と『半夏生』は絶対禁句タコ。",
-    "霊力が乱れて全然違う人が降りてくるタコ〜！",
-    "昔うっかり『明石焼き』に反応しちゃって、江戸時代の魚屋さんが降りてきたことがあるタコ。",
-    "あれは焦ったタコ…。",
-    "あと、イタコの世界には『審神者（さにわ）』って役があるタコ。",
-    "降りてきた霊が本物か見極める係タコ。",
-    "オラはそれも1匹で兼ねてるタコ、えっへん。",
-    "政治家って、テレビだとケンカしてる場面ばっかり切り取られるタコ。",
-    "でも会議録をよーく読むと、その人が何を大事にしてるか、ちゃんと滲み出てるタコ。",
-    "考えが違う人の話も、理由まで聞くと『あー、そういう筋道か』ってなるタコ。",
-    "好きか嫌いかは、そのあと決めればいいタコ。",
-    "でも、政治家と話すことってなかなかないタコね。",
-    "代わりにオラが、降ろして話すタコ",
-    "おっ、吸盤がピリピリしてきたタコ！",
-    "そろそろ霊界の扉が開くタコ〜！",
+    "昔は迷えるマグロやイカの霊を呼んでたけど、海底ケーブルに足が絡まって感電してから、永田町の『会議録の霊波』を受信できるようになったタコ！",
+    "政治家の言葉は1回が長くて重たいタコ〜。今、8本の足の吸盤で記憶の欠片を1個ずつ磨いてるところタコ。",
+    "オラの前で『たこ焼き』と『半夏生』は禁句タコ。霊力が乱れて全然違う人が降りてくるタコ〜！",
+    "昔うっかり『明石焼き』に反応して、江戸時代の魚屋さんが降りてきたことがあるタコ。あれは焦ったタコ…。",
+    "イタコの世界には『審神者（さにわ）』って役があるタコ。降りてきた霊が本物かどうか見極める係タコ。オラはそれも兼ねてるタコ、えっへん。",
+    "政治家って、テレビだと争点の話ばっかりタコ。でも記録をよーく読むと、その人が何を大事にしてるか、ちゃんと滲み出てるタコ。",
+    "考えが違う人の話も、理由まで聞くと『あー、そういう筋道か』ってなるタコ。好きか嫌いかは、そのあと決めればいいタコ。",
 ]
 
 DEEP_QUESTIONS = [
@@ -215,13 +206,6 @@ SYSTEM_PROMPT = """あなたは、国会会議録をもとにイタコ蛸が口�
 
 LOW_CONF_NOTE = "- 今回の質問に直接関係する発言記録は見つかっていない。最初にそのことを一言伝え、カルテの価値観からの推測として控えめに答える。"
 
-EXPAND_PROMPT = """有権者と政治家「{speaker}」の会話の続きです。最新の質問の指示語や省略を会話履歴から補い、国会会議録を検索するための具体的なキーワードを含む検索文を1文だけ出力してください。
-
-会話履歴:
-{history}
-
-最新の質問: {question}"""
-
 SANIWA_PROMPT = """あなたはイタコ蛸。降りてきた霊の言葉が本物かを見極める「審神者（さにわ）」も務めます。
 政治家「{speaker}」の再現人格が答えた内容を、発言記録と照らし合わせて点検してください。
 語尾は「〜タコ」。特定の政治的立場に肩入れせず、短い箇条書きで。
@@ -302,6 +286,9 @@ class Turn:
   level: int  # 霊力 0〜5
   answer: str = ""
   cited: list[int] = field(default_factory=list)
+  model: str = ""                                       # 実際に返答したモデル
+  timings: dict = field(default_factory=dict)           # 計測（秒）
+  notes: list[str] = field(default_factory=list)        # 再試行などの記録
 
 
 def cited_numbers(text: str, n_sources: int) -> list[int]:
@@ -318,8 +305,13 @@ def reiryoku_level(sources: list) -> int:
 # 本体
 # ============================================================
 class Itako:
-  def __init__(self, api_key: str, data_dir: str):
-    self.client = genai.Client(api_key=api_key)
+  def __init__(self, api_key: str, data_dir: str, chat_models=None, fast_models=None):
+    self.client = genai.Client(
+        api_key=api_key, http_options=types.HttpOptions(timeout=REQUEST_TIMEOUT_MS)
+    )
+    self.chat_models = chat_models or CHAT_MODELS
+    self.fast_models = fast_models or FAST_MODELS
+    self.cooldown: dict[str, float] = {}  # モデル名 → この時刻まで使わない
     self.profile_dir = os.path.join(data_dir, "profiles")
     os.makedirs(self.profile_dir, exist_ok=True)
     chroma = chromadb.PersistentClient(path=os.path.join(data_dir, "chroma_db_v2"))
@@ -336,6 +328,7 @@ class Itako:
     """1ページ取得するたびにベクトル化・保存し、(取得数, 総数, 保存チャンク数) を yield する。
     発言が1件もなければ何も yield しない。"""
     start, saved = 1, 0
+    self.register_timings = {"会議録の取得": 0.0, "ベクトル化": 0.0}
     while True:
       t0 = time.time()
       res = requests.get(
@@ -352,6 +345,7 @@ class Itako:
       )
       res.raise_for_status()
       data = res.json()
+      self.register_timings["会議録の取得"] += time.time() - t0
       total = min(int(data.get("numberOfRecords") or 0), MAX_RECORDS)
       if total == 0:
         return
@@ -359,10 +353,12 @@ class Itako:
       records = [r for r in page if normalize_name(r.get("speaker")) == speaker]
       docs, metas, ids = build_chunks(records, speaker)
       if docs:
+        t1 = time.time()
         embs = self.embed_model.encode(
             [f"passage: {d}" for d in docs], normalize_embeddings=True, batch_size=64
         ).tolist()
         self.collection.upsert(ids=ids, embeddings=embs, documents=docs, metadatas=metas)
+        self.register_timings["ベクトル化"] += time.time() - t1
         saved += len(docs)
       yield min(start - 1 + len(page), total), total, saved
 
@@ -398,14 +394,13 @@ class Itako:
       sources[f"S{n}"] = {"date": m["date"], "meeting": m["meeting"], "url": m["url"]}
       blocks.append(f"[S{n}]（{m['date']} {m['meeting']} / {m['role']}）\n{docs[i]}")
 
-    res = self.client.models.generate_content(
-        model=PROFILE_MODEL,
-        contents=PROFILE_PROMPT.format(speaker=speaker, samples="\n\n".join(blocks)),
-        config=types.GenerateContentConfig(
-            temperature=0.2, response_mime_type="application/json"
-        ),
+    text = self._generate(
+        self.chat_models,
+        PROFILE_PROMPT.format(speaker=speaker, samples="\n\n".join(blocks)),
+        thinking="low",
+        response_mime_type="application/json",
     )
-    profile = parse_json(res.text)
+    profile = parse_json(text)
     profile["_sources"] = sources
     profile["_built_from"] = len(docs)
     with open(self._profile_path(speaker), "w", encoding="utf-8") as f:
@@ -413,22 +408,11 @@ class Itako:
     return profile
 
   # ---------- 対話 ----------
-  def _expand_query(self, speaker: str, question: str, history: list[dict]) -> str:
-    lines = [
-        f"{'有権者' if h['role'] == 'user' else speaker}: {h['text'][:200]}"
-        for h in history[-4:]
-    ]
-    res = self.client.models.generate_content(
-        model=FAST_MODEL,
-        contents=EXPAND_PROMPT.format(speaker=speaker, history="\n".join(lines), question=question),
-        config=types.GenerateContentConfig(
-            temperature=0, thinking_config=types.ThinkingConfig(thinking_budget=0)
-        ),
-    )
-    return (res.text or question).strip()
-
   def retrieve(self, speaker: str, question: str, history: list[dict]) -> list[dict]:
-    query = self._expand_query(speaker, question, history) if history else question
+    # 「それって？」のような短い追加質問でも話題が途切れないよう、
+    # 直前の自分の質問をつなげて検索する（AI に検索文を作らせると1回分待ち時間が増えるため）
+    prev = [h["text"] for h in history if h["role"] == "user"][-1:]
+    query = " ".join(prev + [question]) if len(question) < 40 and prev else question
     # 「何を」と「なぜ」の2方向で検索し、価値観や経緯が語られた発言も拾う
     queries = [f"query: {query}", f"query: {query} その背景にある考え方・理由・経験"]
     q_emb = self.embed_model.encode(queries, normalize_embeddings=True).tolist()
@@ -444,10 +428,13 @@ class Itako:
         if id_ not in merged or merged[id_]["sim"] < sim:
           merged[id_] = {"doc": doc, "meta": meta, "sim": sim}
     hits = sorted(merged.values(), key=lambda h: h["sim"], reverse=True)
+    self.last_top_sim = hits[0]["sim"] if hits else None  # しきい値調整用
     return [h for h in hits if h["sim"] >= MIN_SIM][:N_RESULTS]
 
   def prepare_turn(self, speaker: str, profile: dict, question: str, history: list[dict]) -> Turn:
+    t0 = time.time()
     sources = self.retrieve(speaker, question, history)
+    search_sec = time.time() - t0
     context = "\n\n---\n\n".join(
         f"[{i}]（{s['meta']['date']} {s['meta']['meeting']} / {s['meta']['role']}）\n{s['doc']}"
         for i, s in enumerate(sources, 1)
@@ -464,47 +451,128 @@ class Itako:
         types.Content(role=h["role"], parts=[types.Part.from_text(text=h["text"])])
         for h in recent
     ]
-    return Turn(question, sources, system, contents, reiryoku_level(sources))
+    turn = Turn(question, sources, system, contents, reiryoku_level(sources))
+    turn.timings["記録探し"] = search_sec
+    return turn
 
-  def stream_reply(self, turn: Turn) -> Iterator[str]:
-    """返答を少しずつ yield する。終わったら turn.answer / turn.cited が埋まる。"""
-    stream = self.client.models.generate_content_stream(
-        model=CHAT_MODEL,
-        contents=turn.contents,
-        config=types.GenerateContentConfig(
-            system_instruction=turn.system,
-            temperature=0.4,
-            thinking_config=types.ThinkingConfig(thinking_budget=CHAT_THINKING_BUDGET),
-        ),
-    )
-    for chunk in stream:
-      if chunk.text:
-        turn.answer += chunk.text
-        yield chunk.text
+  def stream_reply(self, turn: Turn, on_retry=None) -> Iterator[str]:
+    """返答を少しずつ yield する。終わったら turn.answer / turn.cited / turn.timings が埋まる。
+
+    混雑などで失敗したら、まだ1文字も返していなければ次のモデルに切り替える。
+    on_retry(メッセージ) で UI に知らせる。
+    """
+    t0 = time.time()
+    last_error = None
+    for i, model in enumerate(self._candidates(self.chat_models, turn.notes)):
+      if i and on_retry:
+        on_retry(retry_message())
+      config = types.GenerateContentConfig(
+          system_instruction=turn.system,
+          thinking_config=types.ThinkingConfig(thinking_level=thinking_for(model, "minimal")),
+      )
+      try:
+        for chunk in self.client.models.generate_content_stream(
+            model=model, contents=turn.contents, config=config
+        ):
+          if chunk.text:
+            if not turn.answer:
+              turn.timings["話し始めまで"] = time.time() - t0
+            turn.answer += chunk.text
+            yield chunk.text
+        turn.model = model
+        break
+      except Exception as e:  # noqa: BLE001
+        if turn.answer or not is_retryable(e):
+          raise  # 途中まで返していたら、続きを別モデルで書かせると不自然になる
+        self._rest(model, e)
+        turn.notes.append(f"{model} {error_label(e)}（{time.time() - t0:.1f}秒）")
+        last_error = e
+    else:
+      raise last_error
+    turn.timings["返答の生成"] = time.time() - t0
     turn.cited = cited_numbers(turn.answer, len(turn.sources))
 
   # ---------- 審神者・お別れ ----------
   def saniwa(self, speaker: str, question: str, answer: str, sources: list[dict]) -> str:
     context = "\n\n".join(f"[{i}] {s['doc']}" for i, s in enumerate(sources, 1)) or "（該当する記録なし）"
-    res = self.client.models.generate_content(
-        model=CHAT_MODEL,
-        contents=SANIWA_PROMPT.format(speaker=speaker, question=question, answer=answer, context=context),
-        config=types.GenerateContentConfig(
-            temperature=0.2, thinking_config=types.ThinkingConfig(thinking_budget=1024)
-        ),
+    return self._generate(
+        self.chat_models,
+        SANIWA_PROMPT.format(speaker=speaker, question=question, answer=answer, context=context),
+        thinking="low",
     )
-    return res.text
 
   def farewell(self, speaker: str, history: list[dict]) -> str:
     dialogue = "\n".join(
         f"{'有権者' if h['role'] == 'user' else speaker}: {h['text']}" for h in history
     )
-    res = self.client.models.generate_content(
-        model=FAST_MODEL,
-        contents=FAREWELL_PROMPT.format(speaker=speaker, dialogue=dialogue),
-        config=types.GenerateContentConfig(temperature=0.5),
-    )
-    return res.text
+    return self._generate(self.fast_models, FAREWELL_PROMPT.format(speaker=speaker, dialogue=dialogue))
+
+  # ---------- Gemini 呼び出し（モデル切り替えつき） ----------
+  def _candidates(self, models: list[str], notes: list[str] | None = None) -> list[str]:
+    """お休み中でないモデルを順に返す。全部お休み中なら、一番早く休みが明けるものを試す"""
+    now = time.time()
+    ready = [m for m in models if self.cooldown.get(m, 0) <= now]
+    if notes is not None:
+      notes += [f"{m} お休み中（あと{self.cooldown[m] - now:.0f}秒）" for m in models if m not in ready]
+    return ready or [min(models, key=lambda m: self.cooldown.get(m, 0))]
+
+  def _rest(self, model: str, e: Exception):
+    code = error_code(e) or ("timeout" if is_timeout(e) else None)
+    self.cooldown[model] = time.time() + COOLDOWN_SEC.get(code, 60)
+
+  def _generate(self, models: list[str], contents, thinking: str = "minimal", **config) -> str:
+    last_error = None
+    for model in self._candidates(models):
+      cfg = types.GenerateContentConfig(
+          thinking_config=types.ThinkingConfig(thinking_level=thinking_for(model, thinking)), **config
+      )
+      try:
+        return self.client.models.generate_content(model=model, contents=contents, config=cfg).text or ""
+      except Exception as e:  # noqa: BLE001
+        if not is_retryable(e):
+          raise
+        self._rest(model, e)
+        last_error = e
+    raise last_error
+
+
+def thinking_for(model: str, wanted: str) -> str:
+  return "low" if wanted == "minimal" and model in NO_MINIMAL_THINKING else wanted
+
+
+def error_code(e: Exception | None) -> int | None:
+  code = getattr(e, "code", None)
+  return code if isinstance(code, int) else None
+
+
+def is_timeout(e: Exception) -> bool:
+  return "timeout" in type(e).__name__.lower()
+
+
+def is_retryable(e: Exception) -> bool:
+  return error_code(e) in COOLDOWN_SEC or is_timeout(e)
+
+
+def error_label(e: Exception) -> str:
+  return "時間切れ" if is_timeout(e) else str(error_code(e))
+
+
+def retry_message() -> str:
+  return tako("この回線は混み合ってるから、別の回線でかけ直すタコ…")
+
+
+def friendly_error(e: Exception) -> str:
+  """ユーザー向けのエラー文。生の JSON は見せない"""
+  code = error_code(e)
+  if code in (503, 500, 504) or is_timeout(e):
+    return "霊界の回線がものすごく混み合ってて、つながらなかったタコ…。少し時間をおいて、もう一回聞いてみてタコ。"
+  if code == 429:
+    return "今日はたくさん呼ばれすぎて、霊力の上限に達したタコ…。しばらく休ませてタコ。"
+  if code in (400, 404):
+    return f"霊界の言葉づかいが変わったみたいで、通じなかったタコ…（{code}）。管理人さんに知らせてほしいタコ。"
+  if code in (401, 403):
+    return "霊界への通行手形（APIキー）が通らなかったタコ…。管理人さんに知らせてほしいタコ。"
+  return f"霊波が途切れたタコ…（{type(e).__name__}）。もう一回聞いてみてタコ。"
 
 
 def _select_samples(docs, metas, embs, max_samples: int = 30) -> list[int]:
