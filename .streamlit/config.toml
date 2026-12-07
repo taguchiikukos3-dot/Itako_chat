@@ -1,0 +1,7 @@
+# 霊界っぽい紫の夜色テーマ
+[theme]
+base = "dark"
+primaryColor = "#b47cff"
+backgroundColor = "#14101f"
+secondaryBackgroundColor = "#241a38"
+textColor = "#ece6f5"
