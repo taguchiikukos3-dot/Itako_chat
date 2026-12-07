@@ -4,6 +4,7 @@
 """
 
 import os
+import re
 
 import streamlit as st
 
@@ -62,31 +63,48 @@ def gauge(level):
   return f"霊力 {'🔮' * level}{'・' * (5 - level)}　（質問に近い発言記録の多さ）"
 
 
-def render_sources(text, sources, cited):
-  if cited:
-    lines = []
-    for n in cited:
-      m = sources[n - 1]["meta"]
-      lines.append(f"[{n}] {m['date']} {m['house']} {m['meeting']}（{m['role']}） [会議録]({m['url']})")
-    st.caption("📜 **引用した発言記録**  \n" + "  \n".join(lines))
-  elif "[カルテ]" not in text:
-    st.caption(tako("今の返答、記録からの引用がひとつもないタコ。推測混じりかもしれないから、『審神者』で確かめるのがおすすめタコ。"))
+def linkify(text, sources):
+  """本文中の [5] を、その発言の会議録ページへのリンクにする"""
+  def repl(match):
+    n = int(match.group(1))
+    if 1 <= n <= len(sources) and sources[n - 1]["meta"].get("url"):
+      return f"[[{n}]]({sources[n - 1]['meta']['url']})"
+    return match.group(0)
+  return re.sub(r"\[(\d+)\](?!\()", repl, text)
+
+
+def render_sources(sources, numbers, title="📜 根拠にした発言記録"):
+  """[番号] と会議録の対応表。抜粋は開閉式で読める"""
+  if not numbers:
+    return
+  lines = []
+  for n in numbers:
+    m = sources[n - 1]["meta"]
+    lines.append(f"**[{n}]** {m['date']} {m['house']} {m['meeting']}（{m['role']}） [会議録を開く]({m['url']})")
+  st.markdown(f"<small>{title}</small>", unsafe_allow_html=True)
+  st.caption("  \n".join(lines))
+  with st.expander("発言の抜粋を読む"):
+    for n in numbers:
+      s = sources[n - 1]
+      st.markdown(f"**[{n}]** {s['meta']['date']} {s['meta']['meeting']}")
+      st.caption(s["doc"])
 
 
 def render_message(m):
   with st.chat_message(m["kind"], avatar=AVATARS[m["kind"]]):
+    sources = m.get("sources") or []
     if m["kind"] == "politician":
       st.caption(gauge(m["level"]))
       if m["level"] == 0:
         st.caption(tako("むむ…この話題の霊波はかなり弱いタコ。ここからは本人の価値観からの推測が多めになるタコ。"))
-      st.markdown(m["text"])
-      render_sources(m["text"], m["sources"], m["cited"])
-    else:
-      st.markdown(m["text"])
+    st.markdown(linkify(m["text"], sources))
+    if m["kind"] == "politician" and not m["cited"] and "[カルテ]" not in m["text"]:
+      st.caption(tako("今の返答、記録からの引用がひとつもないタコ。推測混じりかもしれないから、『審神者』で確かめるのがおすすめタコ。"))
+    render_sources(sources, m.get("cited") or [])
 
 
-def add_tako(text):
-  S.messages.append({"kind": "tako", "text": text})
+def add_tako(text, sources=None, cited=None):
+  S.messages.append({"kind": "tako", "text": text, "sources": sources or [], "cited": cited or []})
 
 
 # ------------------------------------------------------------
@@ -185,7 +203,10 @@ with tab_chat:
     with st.spinner("🔍 審神者タコが霊波を見極め中…"):
       try:
         t = S.last_turn
-        add_tako("**🔍 審神者タコの見極め**\n\n" + itako.saniwa(S.speaker, t["question"], t["answer"], t["sources"]))
+        verdict = itako.saniwa(S.speaker, t["question"], t["answer"], t["sources"])
+        # 審神者は返答で引用されなかった記録にも触れるので、言及された番号を拾って対応表を出す
+        numbers = core.cited_numbers(verdict, len(t["sources"])) or list(range(1, len(t["sources"]) + 1))
+        add_tako("**🔍 審神者タコの見極め**\n\n" + verdict, t["sources"], numbers)
       except Exception as e:  # noqa: BLE001
         add_tako(tako(f"見極めの途中で墨を吐いちゃったタコ…（{e}）"))
 
@@ -251,7 +272,7 @@ if prompt:
         if turn.level == 0:
           st.caption(tako("むむ…この話題の霊波はかなり弱いタコ。ここからは本人の価値観からの推測が多めになるタコ。"))
         st.write_stream(itako.stream_reply(turn))
-        render_sources(turn.answer, turn.sources, turn.cited)
+        # 出典リンク付きの表示は、直後の st.rerun() で render_message が描き直す
       except Exception as e:  # noqa: BLE001
         st.markdown(tako(f"ぎゃっ！霊波が途切れたタコ…（{e}）"))
         S.messages.pop()  # 失敗した質問は履歴に残さない
