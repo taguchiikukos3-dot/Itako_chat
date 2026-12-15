@@ -190,7 +190,7 @@ SYSTEM_PROMPT = """あなたは、国会会議録をもとにイタコ蛸が口�
 - 必要なときだけ、相手の考えや経験を尋ねる問いかけを1つ添える（毎回でなくてよい）。
 
 # 根拠のルール（最重要）
-- 【発言記録】に基づく内容には、文末に [1] [2] のように番号を付ける。
+- 【発言記録】に基づく内容には、文末に [1] のように番号を付ける。複数なら [1][4] と1つずつ括弧に入れる（[1, 4] とは書かない）。
 - 【人物像カルテ】に基づく内容には [カルテ] と付ける。
 - どちらにも根拠がない内容は、必ず「記録には残っていないけれど、私の考え方からすると」と前置きして推測だと明示する。
 - 数値・法案名・日付・他人の発言・不祥事・私生活は、記録にあるもの以外は作らない。聞かれたら「記録には見当たりません」と答える。
@@ -291,8 +291,90 @@ class Turn:
   notes: list[str] = field(default_factory=list)        # 再試行などの記録
 
 
+# [1] [1, 4] [1・4] ［１］ [1][カルテ] [1, カルテ] などをまとめて拾う（直後が "(" のリンクは除く）
+CITE_PATTERN = re.compile(
+    r"[\[［]\s*((?:\d+|カルテ)(?:\s*[,，、・]\s*(?:\d+|カルテ))*)\s*[\]］](?!\()"
+)
+
+
+def _cite_tokens(group: str) -> list[str]:
+  import unicodedata
+  return [t.strip() for t in re.split(r"[,，、・]", unicodedata.normalize("NFKC", group)) if t.strip()]
+
+
 def cited_numbers(text: str, n_sources: int) -> list[int]:
-  return sorted({int(n) for n in re.findall(r"\[(\d+)\]", text) if 1 <= int(n) <= n_sources})
+  """本文に出てくる有効な引用番号（重複なし・出てきた順）"""
+  seen: list[int] = []
+  for m in CITE_PATTERN.finditer(text or ""):
+    for t in _cite_tokens(m.group(1)):
+      if t.isdigit() and 1 <= int(t) <= n_sources and int(t) not in seen:
+        seen.append(int(t))
+  return seen
+
+
+def renumber_citations(text: str, sources: list[dict]) -> tuple[str, list[dict], list[int]]:
+  """引用番号を、本文に出てきた順に 1, 2, 3… と振り直す。
+
+  - [1, 4, 7] は [1][2][3] のように1つずつに分ける
+  - 存在しない番号（記録が8件なのに [9] など）は本文から消す
+  - 引用された記録を先頭に並べ替えた sources を返す（審神者でも番号がずれないように）
+  戻り値: (新しい本文, 並べ替えた sources, 引用された新番号のリスト)
+  """
+  order = cited_numbers(text, len(sources))
+  new_no = {old: i for i, old in enumerate(order, 1)}
+
+  def repl(m):
+    out = []
+    for t in _cite_tokens(m.group(1)):
+      if t == "カルテ":
+        out.append("[カルテ]")
+      elif t.isdigit() and int(t) in new_no:
+        out.append(f"[{new_no[int(t)]}]")
+    return "".join(dict.fromkeys(out))  # 同じ括弧内の重複を除く
+
+  new_text = CITE_PATTERN.sub(repl, text or "")
+  new_text = re.sub(r"[ \u3000]+([。、．，])", r"\1", new_text)  # 消した番号の跡の空白
+  rest = [s for i, s in enumerate(sources, 1) if i not in new_no]
+  return new_text, [sources[o - 1] for o in order] + rest, list(range(1, len(order) + 1))
+
+
+# ============================================================
+# タコの禁句（言われると霊力が乱れて、別の誰かが降りてくる）
+# ============================================================
+# 検出用の文字列（ひらがな・漢字） → タコが叫ぶときの言い方
+NG_WORDS = {
+    "たこやき": "たこ焼き", "たこ焼": "たこ焼き", "蛸焼": "たこ焼き",
+    "あかしやき": "明石焼き", "明石焼": "明石焼き",
+    "はんげしょう": "半夏生", "半夏生": "半夏生",
+    "すだこ": "酢だこ", "酢だこ": "酢だこ", "酢蛸": "酢だこ",
+    "ゆでだこ": "茹でダコ", "茹でだこ": "茹でダコ", "茹で蛸": "茹でダコ",
+    "たこさし": "タコ刺し", "たこ刺": "タコ刺し",
+    "たこめし": "たこ飯", "たこ飯": "たこ飯", "蛸飯": "たこ飯",
+    "たこわさ": "たこわさ", "たこぶつ": "タコぶつ", "たこらいす": "タコライス",
+    "たこなぐり": "タコ殴り", "たこ殴": "タコ殴り",
+}
+
+
+def to_hiragana(text: str) -> str:
+  import unicodedata
+  text = unicodedata.normalize("NFKC", text or "").lower()
+  return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in text)
+
+
+def find_ng_word(text: str) -> str | None:
+  """禁句が入っていれば、その言い方を返す（カタカナ・全角半角の違いは無視）"""
+  h = to_hiragana(text).replace(" ", "")
+  return next((shown for w, shown in NG_WORDS.items() if w in h), None)
+
+
+# 霊界DBに誰もいないとき、混線して降りてくる霊たち（政治と関係ない、ただの通りすがり）
+STRAY_SPIRITS = [
+    ("江戸時代の魚屋・八五郎", "へいらっしゃい！今朝あがったばかりの活きのいい蛸だよ！…ん？ここはどこでい？こくかい？知らねえなあ。"),
+    ("明石の漁師の霊", "わしの蛸壺、どこいったか知らんか？…国会？そんなもん、潮の流れに比べたらちっぽけなもんや。"),
+    ("大阪の屋台のおっちゃんの霊", "まいど！ソースにする？だし醤油にする？…あれ、お客さんちゃうんかいな。"),
+    ("田んぼの神さま", "半夏生までに田植えは済んだかの？蛸を食べて、精をつけるんじゃぞ…ほっほっほ。"),
+    ("竜宮城の門番", "乙姫さまは今お留守じゃ。…なに、政治家？浦島太郎なら三百年前に帰ったぞ。"),
+]
 
 
 def reiryoku_level(sources: list) -> int:
@@ -372,6 +454,10 @@ class Itako:
   # ---------- カルテ ----------
   def _profile_path(self, speaker: str) -> str:
     return os.path.join(self.profile_dir, f"{speaker}.json")
+
+  def summoned_speakers(self) -> list[str]:
+    """カルテまで作り終えた（すぐ降ろせる）人の一覧"""
+    return sorted(p[:-5] for p in os.listdir(self.profile_dir) if p.endswith(".json"))
 
   def load_profile(self, speaker: str) -> dict | None:
     path = self._profile_path(speaker)
@@ -490,7 +576,7 @@ class Itako:
     else:
       raise last_error
     turn.timings["返答の生成"] = time.time() - t0
-    turn.cited = cited_numbers(turn.answer, len(turn.sources))
+    turn.answer, turn.sources, turn.cited = renumber_citations(turn.answer, turn.sources)
 
   # ---------- 審神者・お別れ ----------
   def saniwa(self, speaker: str, question: str, answer: str, sources: list[dict]) -> str:
