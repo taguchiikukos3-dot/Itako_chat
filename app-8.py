@@ -1,11 +1,19 @@
 """🐙 イタコ蛸の口寄せ所（Streamlit 版）
 
 起動: streamlit run app.py
-タコの画像: このファイルと同じ場所に tako.png（または .jpg / .webp）を置く
+
+画像（どれも任意。このファイルと同じ場所に置く）
+  tako.png             … 画面上部とタコのアイコン
+  bubble_tako.png      … タコの吹き出し（手描き）。しっぽは左上の角に描く
+  bubble_user.png      … あなたの吹き出し（手描き）。しっぽは右上の角に描く
+  bubble_politician.png / bubble_spirit.png … 政治家・通りすがりの霊の吹き出し
+  白背景で描いても、外側の白は自動で抜く。
 """
 
+import base64
 import logging
 import os
+import random
 import re
 import time
 from pathlib import Path
@@ -19,15 +27,16 @@ from itako_core import tako
 MAX_QUESTIONS = int(os.environ.get("ITAKO_MAX_QUESTIONS", "30"))
 # URL の末尾に ?debug=1 を付けると、どこに時間がかかっているかを各返答の下に出す
 DEBUG = st.query_params.get("debug") == "1"
+# 手描き吹き出しの、伸ばさずにそのまま使う角の大きさ（画像の幅・高さに対する割合）と太さ
+BUBBLE_SLICE = os.environ.get("ITAKO_BUBBLE_SLICE", "30%")
+BUBBLE_BORDER = os.environ.get("ITAKO_BUBBLE_BORDER", "22px")
+BUBBLE_TEXT = os.environ.get("ITAKO_BUBBLE_TEXT", "#2a2238")  # 手描き吹き出しの中の文字色
+END_WORDS = {"終了", "おわり", "終わり", "exit", "quit", "さようなら", "またね"}
+KINDS = ("user", "tako", "politician", "spirit")
+
 logger = logging.getLogger("itako")
 logging.basicConfig(level=logging.INFO)
-END_WORDS = {"終了", "おわり", "終わり", "exit", "quit", "さようなら", "またね"}
-
 HERE = Path(__file__).parent
-TAKO_PATH = next(
-    (HERE / f"tako.{ext}" for ext in ("png", "jpg", "jpeg", "webp") if (HERE / f"tako.{ext}").exists()),
-    None,
-)
 
 st.set_page_config(
     page_title="イタコ蛸の口寄せ所", page_icon="🐙", layout="centered",
@@ -35,14 +44,20 @@ st.set_page_config(
 )
 
 
+# ------------------------------------------------------------
+# 画像
+# ------------------------------------------------------------
+def find_image(stem):
+  return next((HERE / f"{stem}.{e}" for e in ("png", "webp", "jpg", "jpeg") if (HERE / f"{stem}.{e}").exists()), None)
+
+
 @st.cache_data
-def prepare_tako_image(path_str, mtime):
-  """タコ画像の白い余白を切り落とし、背景が透過していなければ白背景を抜く。
+def prepare_image(path_str, mtime, pad):
+  """白い余白を切り落とし、背景が透過していなければ白背景を抜く。
 
   - すでに透過している画像は、余白を切るだけ
   - 白背景の画像は、四隅からつながっている白い領域だけを背景とみなして抜く
-    （着物の白など、絵の内側の白は残す）
-  - 背景との境目は「白を透明に置き換える」処理で、ふわっとした輪郭を保つ
+    （着物や吹き出しの内側の白は残す）
   mtime はファイルを差し替えたときにキャッシュを作り直すための引数
   """
   import io
@@ -58,13 +73,11 @@ def prepare_tako_image(path_str, mtime):
       ImageDraw.floodfill(marker, xy, (255, 0, 255), thresh=60)
     m = np.asarray(marker)
     bg = (m[..., 0] == 255) & (m[..., 1] == 0) & (m[..., 2] == 255)
-
-    # 背景に接する幅8px の帯だけ、白を透明に置き換える
     near = np.asarray(Image.fromarray(bg.astype(np.uint8) * 255).filter(ImageFilter.MaxFilter(17))) > 0
-    band = near & ~bg
+    band = near & ~bg  # 背景に接する幅8px の帯だけ、白を透明に置き換える
     rgba = np.asarray(img).astype(np.float32)
     rgb = rgba[..., :3]
-    a = (255 - rgb).max(axis=2) / 255  # 白からどれだけ離れているか
+    a = (255 - rgb).max(axis=2) / 255
     soft_rgb = 255 - (255 - rgb) / np.maximum(a, 1e-3)[..., None]
     rgb[band] = soft_rgb[band]
     alpha = np.full(bg.shape, 255.0)
@@ -74,10 +87,8 @@ def prepare_tako_image(path_str, mtime):
     rgba[..., 3] = alpha
     img = Image.fromarray(rgba.astype(np.uint8), "RGBA")
 
-  # 余白を切り落とす（タコを大きく見せる）
   bbox = img.getchannel("A").point(lambda v: 255 if v > 20 else 0).getbbox()
   if bbox:
-    pad = 16
     img = img.crop((
         max(0, bbox[0] - pad), max(0, bbox[1] - pad),
         min(img.width, bbox[2] + pad), min(img.height, bbox[3] + pad),
@@ -87,16 +98,22 @@ def prepare_tako_image(path_str, mtime):
   return buf.getvalue()
 
 
-TAKO_IMAGE = None
-if TAKO_PATH:
+def load_image(stem, pad):
+  path = find_image(stem)
+  if not path:
+    return None
   try:
-    TAKO_IMAGE = prepare_tako_image(str(TAKO_PATH), TAKO_PATH.stat().st_mtime)
+    return prepare_image(str(path), path.stat().st_mtime, pad)
   except Exception:  # noqa: BLE001  画像処理に失敗しても元画像で表示する
-    TAKO_IMAGE = TAKO_PATH.read_bytes()
+    return path.read_bytes()
 
+
+TAKO_IMAGE = load_image("tako", pad=16)
+BUBBLE_IMAGES = {k: load_image(f"bubble_{k}", pad=0) for k in KINDS}
 AVATARS = {
     "user": "🧑",
     "politician": "🎙️",
+    "spirit": "👻",
     "tako": TAKO_IMAGE if TAKO_IMAGE else "🐙",
 }
 
@@ -117,11 +134,12 @@ def get_itako():
   if not api_key:
     st.error("GEMINI_API_KEY が設定されていないタコ。Streamlit の Secrets に登録してね。")
     st.stop()
-  t0 = time.time()
+
   def model_list(key):
     value = get_secret(key)
     return [m.strip() for m in value.split(",") if m.strip()] if value else None
 
+  t0 = time.time()
   obj = core.Itako(
       api_key, get_secret("ITAKO_DATA_DIR", "./kokkai_data"),
       chat_models=model_list("GEMINI_CHAT_MODELS"), fast_models=model_list("GEMINI_FAST_MODELS"),
@@ -151,16 +169,65 @@ itako = get_itako()
 S = st.session_state
 
 
-def back_to_summon(message):
-  S.update(phase="summon", speaker="", profile=None, history=[], last_turn=None)
-  add_tako(message)
+# ------------------------------------------------------------
+# 吹き出し
+# ------------------------------------------------------------
+def bubble_css():
+  colors = {  # (背景, ふち)
+      "tako": ("#3a2a55", "#b47cff66"),
+      "user": ("#57407e", "#d9c2ff55"),
+      "politician": ("#1f2b40", "#8fb8ff55"),
+      "spirit": ("#1f3a33", "#9fe6c855"),
+  }
+  css = [
+      '[data-testid="stSidebarCollapsedControl"] { display: none; }',
+      ".itako-title { text-align: center; margin: 0.2rem 0 0; }",
+      ".itako-sub { text-align: center; opacity: 0.7; font-size: 0.85rem; margin-bottom: 1.5rem; }",
+      # チャット欄の行：背景を消し、吹き出しは中身の幅だけにする
+      '[data-testid="stChatMessage"] { background: transparent !important; align-items: flex-start; padding: 0.35rem 0; }',
+      '[data-testid="stChatMessage"]:has([class*="st-key-bubble_"]) [data-testid="stChatMessageContent"]'
+      " { flex: 0 1 auto; max-width: 86%; min-width: 0; }",
+      # あなたの発言は右側
+      '[data-testid="stChatMessage"]:has([class*="st-key-bubble_user"]) { flex-direction: row-reverse; }',
+      '[data-testid="stChatMessage"]:has([class*="st-key-bubble_user"]) [data-testid="stChatMessageContent"]'
+      " { margin-left: auto; }",
+      '[class*="st-key-bubble_"] { position: relative; padding: 0.75rem 1rem; border-radius: 18px; }',
+      '[class*="st-key-bubble_"]::before { content: ""; position: absolute; top: 14px;'
+      " border-style: solid; }",
+  ]
+  for kind, (bg, edge) in colors.items():
+    sel = f'[class*="st-key-bubble_{kind}"]'
+    img = BUBBLE_IMAGES.get(kind)
+    if img:
+      url = "data:image/png;base64," + base64.b64encode(img).decode()
+      css.append(
+          f"{sel} {{ background: none; border-radius: 0; padding: 0.1rem 0.3rem;"
+          f" border: {BUBBLE_BORDER} solid transparent;"
+          f' border-image: url("{url}") {BUBBLE_SLICE} fill / {BUBBLE_BORDER} stretch; }}'
+      )
+      css.append(f"{sel}::before {{ display: none; }}")
+      # 手描きの吹き出しは内側が白いことが多いので、文字を濃い色にする
+      css.append(f"{sel}, {sel} :is(p, li, span, strong, em, h1, h2, h3, h4, div) {{ color: {BUBBLE_TEXT} !important; }}")
+    else:
+      css.append(f"{sel} {{ background: {bg}; border: 1.5px solid {edge}; }}")
+      if kind == "user":  # しっぽは右
+        css.append(f"{sel}::before {{ right: -9px; border-width: 7px 0 7px 10px;"
+                   f" border-color: transparent transparent transparent {bg}; }}")
+      else:
+        css.append(f"{sel}::before {{ left: -9px; border-width: 7px 10px 7px 0;"
+                   f" border-color: transparent {bg} transparent transparent; }}")
+  css.append('[class*="st-key-bubble_politician"] { box-shadow: 0 0 18px #8fb8ff22; }')
+  css.append('[class*="st-key-bubble_spirit"] { box-shadow: 0 0 18px #9fe6c833; }')
+  return "<style>\n" + "\n".join(css) + "\n</style>"
 
 
-# ------------------------------------------------------------
-# 表示部品
-# ------------------------------------------------------------
 def gauge(level):
   return f"霊力 {'🔮' * level}{'・' * (5 - level)}　（質問に近い発言記録の多さ）"
+
+
+def unwrap_tako(text):
+  """吹き出しの中では 🐙「…」 の囲みは要らないので外す"""
+  return re.sub(r"🐙「(.*?)」", r"\1", text, flags=re.S)
 
 
 def linkify(text, sources):
@@ -175,6 +242,7 @@ def linkify(text, sources):
 
 def render_sources(sources, numbers):
   """[番号] と会議録の対応表。抜粋は開閉式で読める"""
+  numbers = [n for n in numbers if 1 <= n <= len(sources)]
   if not numbers:
     return
   lines = []
@@ -189,22 +257,34 @@ def render_sources(sources, numbers):
       st.caption(s["doc"])
 
 
-def render_message(m):
-  with st.chat_message(m["kind"], avatar=AVATARS[m["kind"]]):
+def render_message(m, idx):
+  kind = m["kind"]
+  with st.chat_message(kind, avatar=AVATARS[kind]), st.container(key=f"bubble_{kind}_{idx}"):
     sources = m.get("sources") or []
-    if m["kind"] == "politician":
+    if kind == "politician":
       st.caption(f"🎙️ {m['speaker']}　{gauge(m['level'])}")
       if m["level"] == 0:
         st.caption(tako("むむ…この話題の霊波はかなり弱いタコ。ここからは本人の価値観からの推測が多めになるタコ。"))
-    if m.get("log"):
-      with st.expander("🕯️ 口寄せのようす"):
-        st.markdown("\n\n".join(m["log"]))
-    st.markdown(linkify(m["text"], sources))
-    if m["kind"] == "politician" and not m["cited"] and "[カルテ]" not in m["text"]:
+    elif kind == "spirit":
+      st.caption(f"👻 {m['speaker']}（混線）")
+    text = unwrap_tako(m["text"]) if kind == "tako" else m["text"]
+    st.markdown(linkify(text, sources))
+    if kind == "politician" and not m["cited"] and "[カルテ]" not in m["text"]:
       st.caption(tako("今の返答、記録からの引用がひとつもないタコ。推測混じりかもしれないから、『審神者』で確かめるのがおすすめタコ。"))
     render_sources(sources, m.get("cited") or [])
     if DEBUG and m.get("timing"):
       st.caption("⏱ " + m["timing"])
+
+
+def post(kind, text, **extra):
+  """発言を履歴に足し、今の描画位置にもすぐ出す（rerun 後も同じ番号で描かれる）"""
+  S.messages.append({"kind": kind, "text": text, **extra})
+  render_message(S.messages[-1], len(S.messages) - 1)
+
+
+def add_tako(text, **extra):
+  """履歴に足すだけ（直後の rerun で描かれる）"""
+  S.messages.append({"kind": "tako", "text": text, **extra})
 
 
 def format_timing(turn, total):
@@ -225,8 +305,9 @@ def oops(prefix, e):
   return tako(prefix + core.friendly_error(e))
 
 
-def add_tako(text, **extra):
-  S.messages.append({"kind": "tako", "text": text, **extra})
+def back_to_summon(message):
+  S.update(phase="summon", speaker="", profile=None, history=[], last_turn=None)
+  add_tako(message)
 
 
 @st.dialog("📜 魂のカルテ", width="large")
@@ -240,16 +321,7 @@ def show_profile():
 # ------------------------------------------------------------
 # ヘッダー：タコをど真ん中に
 # ------------------------------------------------------------
-st.markdown(
-    """
-<style>
-  [data-testid="stSidebarCollapsedControl"] { display: none; }
-  .itako-title { text-align: center; margin: 0.2rem 0 0; }
-  .itako-sub { text-align: center; opacity: 0.7; font-size: 0.85rem; margin-bottom: 1.5rem; }
-</style>
-""",
-    unsafe_allow_html=True,
-)
+st.markdown(bubble_css(), unsafe_allow_html=True)
 _, mid, _ = st.columns([1, 2, 1])
 with mid:
   if TAKO_IMAGE:
@@ -267,8 +339,8 @@ st.markdown(
 # ------------------------------------------------------------
 # これまでの会話
 # ------------------------------------------------------------
-for m in S.messages:
-  render_message(m)
+for i, m in enumerate(S.messages):
+  render_message(m, i)
 live = st.container()  # 今回の処理を、タコの儀式メニューより上に表示するための枠
 
 
@@ -301,7 +373,9 @@ else:
   placeholder, disabled = f"{S.speaker}さんに聞いてみる（「おわり」でお別れ）", False
 
 prompt = st.chat_input(placeholder, disabled=disabled)
-if prompt and S.phase == "summon":
+if prompt and core.find_ng_word(prompt):
+  action = ("ng", prompt, core.find_ng_word(prompt))
+elif prompt and S.phase == "summon":
   action = ("summon", prompt)
 elif prompt:
   action = ("farewell",) if prompt.strip().lower() in END_WORDS else ("ask", prompt)
@@ -319,50 +393,50 @@ def clean_name(text):
 
 
 def summon(raw):
-  S.messages.append({"kind": "user", "text": raw})
   speaker = clean_name(raw)
+  t_start = time.time()
   with live:
-    render_message(S.messages[-1])
-    with st.chat_message("tako", avatar=AVATARS["tako"]):
+    post("user", raw)
+    stories = st.container()   # タコの身の上話が順に積み上がる
+    status = st.empty()        # その下に進捗バー
+    with stories:
       if not speaker:
-        add_tako(tako("名前が読み取れなかったタコ〜。フルネームの漢字だけ書いてみてタコ。"))
+        post("tako", tako("名前が読み取れなかったタコ〜。フルネームの漢字だけ書いてみてタコ。"))
         return
-      log = []
-      t_start = time.time()
-
-      def say(text):
-        log.append(text)
-        st.markdown(text)
 
       if itako.is_registered(speaker):
-        say(tako(f"ぬぬぬ…『{speaker}』の魂は霊界DBに登録済みタコ！すぐ降ろすタコ〜！"))
+        post("tako", tako(f"ぬぬぬ…『{speaker}』の魂は霊界DBに登録済みタコ！すぐ降ろすタコ〜！"))
       else:
-        say(tako(f"『{speaker}』はまだ霊界DBにいないタコ。永田町の会議録から巻物をたぐり寄せるタコ〜！待ってる間、オラの身の上話でも聞くタコ。"))
-        bar = st.progress(0.0, text="📜 巻物をたぐり寄せ中…")
-        story_i, saved = 0, 0
+        post("tako", tako(f"『{speaker}』はまだ霊界DBにいないタコ。永田町の会議録から巻物をたぐり寄せるタコ〜！待ってる間、オラの身の上話でも聞くタコ。"))
+        bar = status.progress(0.0, text="📜 巻物をたぐり寄せ中…")
+        story_i, saved, total = 0, 0, 0
         try:
           for fetched, total, saved in itako.register(speaker):
             if story_i < len(core.TAKO_STORIES):
-              say(tako(core.TAKO_STORIES[story_i]))
+              post("tako", tako(core.TAKO_STORIES[story_i]))
               story_i += 1
             bar.progress(fetched / total, text=f"📜 巻物 {fetched} / {total} 本（記憶の欠片 {saved} 個）")
         except Exception as e:  # noqa: BLE001
-          add_tako(tako(f"ぎゃっ！通信エラーで霊力が途切れたタコ…（{e}）もう一回名前を書いてみてタコ。"), log=log)
+          status.empty()
+          logger.exception("会議録の取得で失敗")
+          post("tako", tako("ぎゃっ！永田町との通信が途切れたタコ…。もう一回名前を書いてみてタコ。"))
           return
+        status.empty()
         if saved == 0:
-          add_tako(tako(f"むむっ…『{speaker}』の国会発言が見つからなかったタコ。漢字が合ってるか確かめて、もう一回書くタコ〜！"), log=log)
+          post("tako", tako(f"むむっ…『{speaker}』の国会発言が見つからなかったタコ。漢字が合ってるか確かめて、もう一回書くタコ〜！"))
           return
+        post("tako", tako(f"ふぅ、巻物 {total} 本ぜんぶ読み終えたタコ！記憶の欠片 {saved} 個、吸盤にしっかり貼りついたタコ。"))
 
       profile = itako.load_profile(speaker)
       if profile is None:
-        with st.spinner("📜 魂のカルテを執筆中…"):
-          say(tako("最後に、記録をぜんぶ眺めて『魂のカルテ』を書いてるタコ。この人が何を大事にしてる人なのか、吸盤で読み解いてるタコ…"))
+        post("tako", tako("最後に、記録をぜんぶ眺めて『魂のカルテ』を書いてるタコ。この人が何を大事にしてる人なのか、吸盤で読み解いてるタコ…"))
+        with status.container(), st.spinner("📜 魂のカルテを執筆中…"):
           try:
             t_prof = time.time()
             profile = itako.build_profile(speaker)
             itako.register_timings = {**getattr(itako, "register_timings", {}), "カルテ作成": time.time() - t_prof}
           except Exception as e:  # noqa: BLE001
-            add_tako(oops("カルテ作りで墨を吐いちゃったタコ。", e), log=log)
+            post("tako", oops("カルテ作りで墨を吐いちゃったタコ。", e))
             return
 
   timings = {**getattr(itako, "register_timings", {}), "口寄せ全体": time.time() - t_start}
@@ -378,9 +452,33 @@ def summon(raw):
           "政策の賛否だけじゃなく『なぜそう考えるのか』を聞くと面白いタコよ〜。"
           "困ったら下の『🐙 タコに頼む』を押すタコ。"
       ),
-      log=log,
       timing=timing,
   )
+
+
+# ------------------------------------------------------------
+# 禁句：霊力が乱れて、ランダムに誰かが降りてくる
+# ------------------------------------------------------------
+def ng_disturb(raw, word):
+  with live:
+    post("user", raw)
+    post("tako", tako(f"ぎゃーっ！？い、今『{word}』って言ったタコ！？それはオラの前では禁句タコ…！れ、霊力が…乱れ…る……"))
+    others = [p for p in itako.summoned_speakers() if p != S.speaker]
+    if others and random.random() < 0.7:
+      new = random.choice(others)
+      profile = itako.load_profile(new)
+      post("tako", tako(
+          f"……あれ？降りてきたのは{new}さんタコ！？呼んでないのに混線しちゃったタコ〜。"
+          "せっかくだから、このまま話してみるタコ？（戻したいときは『🐙 タコに頼む』→『別の人を呼ぶ』タコ）"
+      ))
+      S.update(phase="talk", speaker=new, profile=profile, history=[], last_turn=None)
+      return
+    name, line = random.choice(core.STRAY_SPIRITS)
+    post("spirit", line, speaker=name)
+    if S.speaker:
+      post("tako", tako(f"ふぅ…{name}にはなんとかお帰りいただいたタコ。{S.speaker}さんはまだいるタコ、続きをどうぞタコ。"))
+    else:
+      post("tako", tako(f"ふぅ…{name}にはなんとかお帰りいただいたタコ。気を取り直して、呼びたい政治家の名前を書くタコ。"))
 
 
 # ------------------------------------------------------------
@@ -388,9 +486,10 @@ def summon(raw):
 # ------------------------------------------------------------
 def ask(question):
   user_msg = {"kind": "user", "text": question}
+  idx = len(S.messages)
   with live:
-    render_message(user_msg)
-    with st.chat_message("politician", avatar=AVATARS["politician"]):
+    render_message(user_msg, idx)
+    with st.chat_message("politician", avatar=AVATARS["politician"]), st.container(key=f"bubble_politician_{idx + 1}"):
       t0 = time.time()
       try:
         with st.spinner("🐙 霊波を受信中タコ…"):
@@ -400,6 +499,7 @@ def ask(question):
       except Exception as e:  # noqa: BLE001
         st.markdown(oops("ぎゃっ！", e))
         st.stop()  # 失敗した質問は履歴に残さない
+  # 番号は stream_reply の最後に 1, 2, 3… と振り直されている。直後の rerun でリンク付きで描き直す
   timing = format_timing(turn, time.time() - t0)
   logger.info("返答 %s", timing)
   S.questions += 1
@@ -419,9 +519,13 @@ def saniwa():
     except Exception as e:  # noqa: BLE001
       add_tako(oops("見極めの途中で墨を吐いちゃったタコ。", e))
       return
-  # 審神者は返答で引用されなかった記録にも触れるので、言及された番号を拾って対応表を出す
+  # 審神者は返答で引用されなかった記録にも触れるので、言及された番号を拾って対応表を出す。
+  # 番号は返答と同じ並び（sources は返答の引用順に並べ替え済み）なので振り直さない
   numbers = core.cited_numbers(verdict, len(t["sources"])) or list(range(1, len(t["sources"]) + 1))
-  add_tako("**🔍 審神者タコの見極め**\n\n" + verdict, sources=t["sources"], cited=numbers)
+  verdict = core.CITE_PATTERN.sub(
+      lambda m: "".join(f"[{x}]" for x in core._cite_tokens(m.group(1))), verdict
+  )
+  add_tako("**🔍 審神者タコの見極め**\n\n" + verdict, sources=t["sources"], cited=sorted(numbers))
 
 
 def farewell():
@@ -437,7 +541,9 @@ def farewell():
 
 if action:
   kind = action[0]
-  if kind == "summon":
+  if kind == "ng":
+    ng_disturb(action[1], action[2])
+  elif kind == "summon":
     summon(action[1])
   elif kind == "ask":
     ask(action[1])
